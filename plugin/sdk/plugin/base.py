@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
 try:
     import tomllib
 except ImportError:  # pragma: no cover
@@ -16,7 +17,11 @@ from plugin.sdk.shared.core.base import NekoPluginBase as _SharedNekoPluginBase
 from plugin.sdk.shared.core.base import PluginMeta as _SharedPluginMeta
 from plugin.sdk.shared.core.events import EventHandler, EventMeta
 from plugin.sdk.shared.i18n import PluginI18n, load_plugin_i18n_from_meta
+from plugin.sdk.shared.models import Ok
 from plugin.sdk.shared.models.exceptions import EntryConflictError
+
+if TYPE_CHECKING:
+    from .settings import PluginSettings
 
 DEFAULT_PLUGIN_VERSION = _DEFAULT_PLUGIN_VERSION
 
@@ -40,6 +45,45 @@ class NekoPluginBase(_SharedNekoPluginBase):
         self._static_ui_config: dict[str, Any] | None = None
         self._list_actions: list[dict[str, Any]] = []
         self._dynamic_entries: dict[str, dict[str, Any]] = {}
+
+        # ── PluginSettings auto-creation ──
+        self._settings_instance: PluginSettings | None = None
+        settings_cls = getattr(type(self), "Settings", None)
+        if settings_cls is not None:
+            from .settings import PluginSettings as _PluginSettingsBase, create_settings_safe
+
+            if isinstance(settings_cls, type) and issubclass(settings_cls, _PluginSettingsBase):
+                toml_section = settings_cls.model_config.get("toml_section", "settings")
+                config_section = self.effective_config.get(toml_section)
+                section_dict = dict(config_section) if isinstance(config_section, Mapping) else None
+                self._settings_instance = create_settings_safe(settings_cls, section_dict)
+
+    def _is_valid_chat_content_block(self, block: dict[str, Any]) -> bool:
+        block_type = block.get("type")
+        if not isinstance(block_type, str):
+            return False
+        if block_type == "text":
+            return isinstance(block.get("text"), str)
+        if block_type in {"image", "url", "audio", "video"}:
+            return isinstance(block.get("url"), str) and bool(block.get("url"))
+        if block_type == "card":
+            return isinstance(block.get("title"), str)
+        if block_type == "json":
+            label = block.get("label")
+            return label is None or isinstance(label, str)
+        if block_type == "table":
+            headers = block.get("headers")
+            rows = block.get("rows", [])
+            if not isinstance(headers, list) or any(not isinstance(h, (str, int, float)) for h in headers):
+                return False
+            if not isinstance(rows, list):
+                return False
+            return all(
+                isinstance(row, list)
+                and all(isinstance(cell, (str, int, float)) or cell is None for cell in row)
+                for row in rows
+            )
+        return False
 
     def _load_plugin_i18n(self) -> PluginI18n:
         meta: dict[str, object] = {"config_path": str(self.config_dir / "plugin.toml")}
@@ -71,6 +115,64 @@ class NekoPluginBase(_SharedNekoPluginBase):
     def config_dir(self) -> Path:
         config_path = getattr(self.ctx, "config_path", None)
         return Path(config_path).parent if config_path is not None else Path.cwd()
+
+    @property
+    def settings(self) -> PluginSettings | None:
+        """Synchronously return the current ``PluginSettings`` instance.
+
+        Returns ``None`` when the plugin class does not define a ``Settings``
+        class attribute.
+        """
+        return self._settings_instance
+
+    @property
+    def effective_config(self) -> dict[str, Any]:
+        """Synchronously return the current effective config dict.
+
+        Prefers the cached ``ctx._effective_config``.  Falls back to a
+        synchronous file read of ``plugin.toml`` when the cache is empty.
+        """
+        cached = getattr(self.ctx, "_effective_config", None)
+        if cached and isinstance(cached, dict):
+            return dict(cached)
+        # Fallback: synchronous read from plugin.toml
+        return self._load_effective_config_sync()
+
+    def _load_effective_config_sync(self) -> dict[str, Any]:
+        """Read ``plugin.toml`` synchronously as a last-resort fallback."""
+        config_path = getattr(self.ctx, "config_path", None)
+        if config_path is None:
+            return {}
+        path = Path(config_path)
+        if not path.is_file():
+            return {}
+        try:
+            try:
+                import tomllib
+            except ModuleNotFoundError:
+                import tomli as tomllib  # type: ignore[no-redef]
+            with path.open("rb") as f:
+                return tomllib.load(f)
+        except Exception:
+            return {}
+
+    def _refresh_settings(self) -> None:
+        """Re-create the ``PluginSettings`` instance from the current config.
+
+        Called by the plugin host after ``ctx._effective_config`` is updated
+        during a ``config_change`` lifecycle event.
+        """
+        settings_cls = getattr(type(self), "Settings", None)
+        if settings_cls is None:
+            return
+        from .settings import PluginSettings as _PluginSettingsBase, create_settings_safe
+
+        if not (isinstance(settings_cls, type) and issubclass(settings_cls, _PluginSettingsBase)):
+            return
+        toml_section = settings_cls.model_config.get("toml_section", "settings")
+        config_section = self.effective_config.get(toml_section)
+        section_dict = dict(config_section) if isinstance(config_section, Mapping) else None
+        self._settings_instance = create_settings_safe(settings_cls, section_dict)
 
     def data_path(self, *parts: str) -> Path:
         base = self.config_dir / "data"
@@ -107,11 +209,133 @@ class NekoPluginBase(_SharedNekoPluginBase):
     async def export_push(self, **kwargs: Any) -> object:
         return await self.ctx.export_push(**kwargs)
 
+    async def export_push_image(self, **kwargs: Any) -> object:
+        return await self.ctx.export_push_image(**kwargs)
+
+    def get_attachments(self) -> list[dict]:
+        """Return image attachments forwarded from the user's chat message."""
+        # Prefer the context's run-scoped implementation (concurrent-safe).
+        try:
+            result = self.ctx.get_attachments()
+            if result:
+                return result
+        except Exception:
+            pass
+        # Fallback to instance attribute set by _handle_trigger.
+        raw = getattr(self, "_last_attachments", None)
+        return list(raw) if isinstance(raw, list) else []
+
+    def get_user_language(self) -> str:
+        """获取当前用户语言代码（同步，零开销）。
+
+        返回值来源（按优先级）：
+        1. ``set_user_language()`` 手动覆盖的值
+        2. 主干通过 ``_ctx.lang`` 下发的请求级语言
+
+        如果都没有则返回空字符串。对于需要兜底的场景，
+        可在 startup 时调用 ``await self.fetch_user_language()``
+        从主干实时查询全局语言并缓存。
+        """
+        try:
+            return self.ctx.get_user_language()
+        except Exception:
+            return ""
+
+    def set_user_language(self, lang: str) -> None:
+        """手动设置用户语言（覆盖主干下发值）。
+
+        传空字符串可清除覆盖，恢复为主干下发值。
+        """
+        try:
+            self.ctx.set_user_language(lang)
+        except Exception:
+            pass
+
+    async def fetch_user_language(self, *, timeout: float = 5.0) -> str:
+        """从主干实时查询全局用户语言（异步 IPC）。
+
+        返回完整语言代码如 ``"zh-CN"``、``"zh-TW"``、``"en"``。
+        查询结果会自动写入 context，后续 ``get_user_language()`` 可直接读取。
+
+        适用于 startup、定时器等没有 ``_ctx.lang`` 的场景。
+        """
+        try:
+            result = await self.system_info.get_user_language(timeout=timeout)
+            if isinstance(result, Ok) and result.value:
+                lang = str(result.value)
+                self.ctx.set_user_language(lang)
+                return lang
+        except Exception:
+            pass
+        return self.get_user_language()
+
     async def finish(self, **kwargs: Any) -> Any:
         return await self.ctx.finish(**kwargs)
 
     def push_message(self, **kwargs: Any) -> object:
         return self.ctx.push_message(**kwargs)
+
+    def push_chat_content(
+        self,
+        blocks: list[dict[str, Any]],
+        *,
+        source: str | None = None,
+        priority: int = 5,
+        target_lanlan: str | None = None,
+    ) -> object:
+        """推送富内容卡片到聊天框（不进入 LLM 上下文）。
+
+        每个 block 是一个内容单元，前端按顺序渲染。
+
+        支持的 block type：
+        - ``{"type": "text", "text": "..."}``
+        - ``{"type": "image", "url": "...", "alt": "..."}``
+        - ``{"type": "url", "url": "...", "title": "..."}``
+        - ``{"type": "table", "headers": [...], "rows": [[...], ...]}``
+        - ``{"type": "card", "card_type": "...", "title": "...", "data": {...}}``
+        - ``{"type": "json", "data": {...}, "label": "..."}``
+
+        Example::
+
+            self.push_chat_content([
+                {"type": "text", "text": "上海今天天气 晴 25°C"},
+                {"type": "text", "text": "体感 23°C | 💧 45% | 💨 12km/h"},
+            ])
+        """
+        validated: list[dict[str, Any]] = []
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            if not self._is_valid_chat_content_block(block):
+                logger = getattr(self.ctx, "logger", None)
+                debug = getattr(logger, "debug", None)
+                if callable(debug):
+                    debug("Skipping invalid chat content block: {}", block.get("type"))
+                continue
+            validated.append(block)
+        if not validated:
+            return None
+
+        # 构建纯文本 fallback（给不支持 blocks 的前端）
+        text_parts: list[str] = []
+        for b in validated:
+            if b["type"] == "text":
+                text_parts.append(str(b.get("text", "")))
+            elif b["type"] == "card":
+                text_parts.append(str(b.get("title", "")))
+
+        return self.push_message(
+            source=source or self.plugin_id,
+            message_type="chat_content",
+            description="",
+            priority=priority,
+            content="\n".join(text_parts) if text_parts else "📋",
+            metadata={
+                "chat_content_blocks": validated,
+                "plugin_id": self.plugin_id,
+            },
+            target_lanlan=target_lanlan,
+        )
 
     def register_music_domains(self, domains: list[str] | str) -> None:
         """

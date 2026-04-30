@@ -1719,6 +1719,7 @@ class DirectTaskExecutor:
         lanlan_name: Optional[str] = None,
         conversation_id: Optional[str] = None,
         on_progress: Optional[Callable[..., Awaitable[None]]] = None,
+        lang: Optional[str] = None,
     ) -> TaskResult:
         """
         Execute a user plugin via HTTP /runs endpoint.
@@ -1819,8 +1820,26 @@ class DirectTaskExecutor:
                 safe_args = dict(plugin_args)
             else:
                 safe_args = {}
+
+            # ── Inject image attachments into plugin args ────────────
+            # If the caller (agent_server) placed attachments at the top
+            # level, keep them as-is — they will be popped by the plugin
+            # subprocess and stored per-request on the context.
+            #
+            # Large base64 data-URL attachments inflate the JSON body sent
+            # to /runs.  We estimate the payload size and extend the HTTP
+            # timeout accordingly so localhost transfers don't time out.
+            _attachment_bytes_estimate = 0
+            _raw_attachments = safe_args.get("_attachments")
+            if isinstance(_raw_attachments, list):
+                for _att in _raw_attachments:
+                    if isinstance(_att, dict):
+                        _url = _att.get("url") or ""
+                        if isinstance(_url, str) and _url.startswith("data:"):
+                            _attachment_bytes_estimate += len(_url)
+
             try:
-                # 构建 _ctx 对象，包含 lanlan_name 和 conversation_id
+                # 构建 _ctx 对象，包含 lanlan_name、conversation_id 和 lang
                 ctx_obj = safe_args.get("_ctx")
                 if not isinstance(ctx_obj, dict):
                     ctx_obj = {}
@@ -1829,6 +1848,9 @@ class DirectTaskExecutor:
                 # 添加 conversation_id，用于关联触发事件和对话上下文
                 if conversation_id:
                     ctx_obj["conversation_id"] = conversation_id
+                # 注入用户语言，供插件侧 i18n 使用
+                if lang and "lang" not in ctx_obj:
+                    ctx_obj["lang"] = lang
                 entry_timeout = _resolve_plugin_entry_timeout(plugin_meta, plugin_entry_id)
                 effective_entry_timeout = _resolve_ctx_entry_timeout(ctx_obj, entry_timeout)
                 ctx_obj["entry_timeout"] = effective_entry_timeout
@@ -1850,7 +1872,15 @@ class DirectTaskExecutor:
                 "args": safe_args,
             }
 
-            timeout = httpx.Timeout(10.0, connect=2.0)
+            # Scale HTTP timeout for large attachment payloads.
+            # Base: 10s.  Add 5s per MB of estimated attachment data.
+            _base_http_timeout = 10.0
+            if _attachment_bytes_estimate > 0:
+                _extra_seconds = (_attachment_bytes_estimate / (1024 * 1024)) * 5.0
+                _http_timeout = _base_http_timeout + min(_extra_seconds, 60.0)
+            else:
+                _http_timeout = _base_http_timeout
+            timeout = httpx.Timeout(_http_timeout, connect=2.0)
             async with httpx.AsyncClient(timeout=timeout, proxy=None, trust_env=False) as client:
                 r = await client.post(runs_endpoint, json=run_body)
                 if not (200 <= r.status_code < 300):
@@ -2070,13 +2100,21 @@ class DirectTaskExecutor:
                 if r.status_code == 200:
                     export_data = r.json()
                     items = export_data.get("items") or []
+                    media_exports: list[Dict[str, Any]] = []
+                    _primary_json_consumed = False
                     for item in items:
                         if not isinstance(item, dict):
                             continue
-                        # Look for the system trigger_response export
-                        if item.get("type") == "json" and (item.get("json") is not None or item.get("json_data") is not None):
+                        item_type = item.get("type")
+                        # Primary result: the system trigger_response (json).
+                        # Only the first json export is used; subsequent
+                        # json items are collected as supplementary media.
+                        if item_type == "json" and (item.get("json") is not None or item.get("json_data") is not None):
+                            if _primary_json_consumed:
+                                continue
                             raw = item.get("json") or item.get("json_data")
                             if isinstance(raw, dict):
+                                _primary_json_consumed = True
                                 plugin_result["data"] = raw.get("data")
                                 plugin_result["meta"] = raw.get("meta")
                                 if raw.get("error"):
@@ -2085,7 +2123,34 @@ class DirectTaskExecutor:
                                         plugin_result["error"] = err.get("message") or str(err)
                                     elif isinstance(err, str):
                                         plugin_result["error"] = err
-                            break
+                        # Collect media exports (binary_url, binary, url)
+                        # so the caller can surface images/audio.
+                        elif item_type in ("binary_url", "binary", "url"):
+                            raw_mime = item.get("mime")
+                            mime = str(raw_mime).lower() if isinstance(raw_mime, str) and raw_mime else None
+                            media_entry: Dict[str, Any] = {
+                                "type": item_type,
+                                "mime": mime,
+                                "description": item.get("description"),
+                                "metadata": item.get("metadata"),
+                            }
+                            if item_type == "binary_url":
+                                media_entry["binary_url"] = item.get("binary_url")
+                            elif item_type == "binary":
+                                media_entry["binary"] = item.get("binary")
+                            elif item_type == "url":
+                                media_entry["url"] = item.get("url")
+                            media_exports.append(media_entry)
+                        elif item_type == "text":
+                            # Text exports are appended as supplementary data
+                            media_exports.append({
+                                "type": "text",
+                                "text": item.get("text"),
+                                "description": item.get("description"),
+                                "metadata": item.get("metadata"),
+                            })
+                    if media_exports:
+                        plugin_result["media"] = media_exports
             except Exception as e:
                 logger.debug("[_await_run_completion] export fetch error: %s", e)
 
@@ -2100,6 +2165,7 @@ class DirectTaskExecutor:
         lanlan_name: Optional[str] = None,
         conversation_id: Optional[str] = None,
         on_progress: Optional[Callable[..., Awaitable[None]]] = None,
+        lang: Optional[str] = None,
     ) -> TaskResult:
         """
         Directly execute a plugin entry by calling /runs with explicit plugin_id and optional entry_id.
@@ -2115,6 +2181,7 @@ class DirectTaskExecutor:
             lanlan_name=lanlan_name,
             conversation_id=conversation_id,
             on_progress=on_progress,
+            lang=lang,
         )
     
     async def refresh_capabilities(self) -> Dict[str, Dict[str, Any]]:

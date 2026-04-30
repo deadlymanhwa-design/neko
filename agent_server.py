@@ -1126,6 +1126,42 @@ def _normalize_lanlan_key(lanlan_name: Optional[str]) -> str:
     return name or "__default__"
 
 
+def _extract_user_attachments(messages: Any) -> list[dict]:
+    """Extract image attachments from the latest user message.
+
+    Returns a list of ``{"type": "image_url", "url": "..."}`` dicts that
+    can be forwarded to plugins via ``_attachments`` in plugin_args.
+    """
+    if not isinstance(messages, list):
+        return []
+    for m in reversed(messages[-10:]):
+        if not isinstance(m, dict) or m.get("role") != "user":
+            continue
+        raw = m.get("attachments") or []
+        if not isinstance(raw, list):
+            continue
+        result: list[dict] = []
+        for item in raw:
+            if isinstance(item, str):
+                url = item.strip()
+            elif isinstance(item, dict):
+                # Handle nested {"image_url": {"url": "..."}} and flat {"url": "..."} formats
+                img_url_field = item.get("image_url")
+                if isinstance(img_url_field, dict):
+                    url = str(img_url_field.get("url") or "").strip()
+                elif isinstance(img_url_field, str):
+                    url = img_url_field.strip()
+                else:
+                    url = str(item.get("url") or "").strip()
+            else:
+                url = ""
+            if url:
+                result.append({"type": "image_url", "url": url})
+        if result:
+            return result
+    return []
+
+
 def _build_user_turn_fingerprint(messages: Any) -> Optional[str]:
     """
     Build a stable fingerprint from user-role messages only.
@@ -1556,11 +1592,18 @@ async def _do_analyze_and_plan(messages: list[dict[str, Any]], lanlan_name: Opti
         enriched_messages = _task_tracker.inject(messages, lanlan_name)
 
         # 一步完成：分析 + 执行
+        # 获取用户语言，传递给插件侧
+        try:
+            _user_lang = _rp_lang(None)
+        except Exception:
+            _user_lang = "zh"
+
         result = await Modules.task_executor.analyze_and_execute(
             messages=enriched_messages,
             lanlan_name=lanlan_name,
             agent_flags=Modules.agent_flags,
-            conversation_id=conversation_id
+            conversation_id=conversation_id,
+            lang=_user_lang,
         )
 
         if result is None:
@@ -1683,6 +1726,16 @@ async def _do_analyze_and_plan(messages: list[dict[str, Any]], lanlan_name: Opti
                 plugin_args = result.tool_args or {}
                 entry_id = result.entry_id
                 up_start = _now_iso()
+
+                # ── Inject image attachments into plugin_args ────────
+                # Extract attachments from the latest user message so
+                # plugins can access images the user uploaded in chat.
+                if isinstance(plugin_args, dict):
+                    _user_attachments = _extract_user_attachments(messages)
+                    if _user_attachments:
+                        plugin_args = dict(plugin_args)
+                        plugin_args["_attachments"] = _user_attachments
+
                 # 获取插件友好名称（用于 HUD 显示）
                 plugin_name = await _get_plugin_friendly_name(plugin_id)
                 logger.info(
@@ -1767,6 +1820,7 @@ async def _do_analyze_and_plan(messages: list[dict[str, Any]], lanlan_name: Opti
                             lanlan_name=lanlan_name,
                             conversation_id=conversation_id,
                             on_progress=_on_plugin_progress,
+                            lang=_user_lang,
                         )
                         up_terminal = "completed" if up_result.success else "failed"
                         run_data = up_result.result.get("run_data") if isinstance(up_result.result, dict) else None

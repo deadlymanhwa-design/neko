@@ -613,6 +613,37 @@ async def _handle_agent_event(event: dict):
             if targets:
                 logger.info("[EventBus] music_play_url broadcasted to %d sessions", len(targets))
             return
+
+        elif event_type == "plugin_chat_content":
+            # Plugin chat content: send directly to frontend WebSocket
+            if lanlan and not mgr:
+                logger.info(
+                    "[EventBus] plugin_chat_content dropped: no target session for lanlan=%s, plugin=%s",
+                    lanlan,
+                    event.get("plugin_id"),
+                )
+                return
+            targets = [mgr] if mgr else [m for _, m in _iter_session_managers()]
+            payload = {
+                "type": "plugin_chat_content",
+                "plugin_id": event.get("plugin_id", "plugin"),
+                "blocks": event.get("blocks", []),
+                "text": event.get("text", ""),
+                "timestamp": event.get("timestamp"),
+            }
+
+            async def _send_chat_content(target_mgr):
+                if target_mgr and target_mgr.websocket and hasattr(target_mgr.websocket, "send_json"):
+                    try:
+                        await target_mgr.websocket.send_json(payload)
+                    except Exception as e:
+                        logger.debug("[EventBus] plugin_chat_content send failed: %s", e)
+
+            await asyncio.gather(*(_send_chat_content(t) for t in targets), return_exceptions=True)
+            if targets:
+                logger.info("[EventBus] plugin_chat_content delivered to %d sessions: plugin=%s", len(targets), event.get("plugin_id"))
+            return
+
         if not mgr and event_type in ("proactive_message", "task_result"):
             fallback_name, fallback_mgr = _select_fallback_session_manager()
             if fallback_mgr is not None:
@@ -1290,6 +1321,7 @@ from main_routers.vrm_router import router as vrm_router # noqa
 from main_routers.websocket_router import router as websocket_router # noqa
 from main_routers.workshop_router import router as workshop_router # noqa
 from main_routers.cookies_login_router import router as cookies_login_router # noqa
+from main_routers.actions_proxy_router import router as actions_proxy_router # noqa
 from main_routers.shared_state import init_shared_state # noqa
 
 
@@ -1337,6 +1369,7 @@ app.include_router(system_router)
 app.include_router(tool_router)
 app.include_router(music_router)
 app.include_router(cookies_login_router) # Cookies登录相关路由，放在最后以避免与其他API路由冲突
+app.include_router(actions_proxy_router)  # Quick Actions Panel: 代理到插件服务器
 app.include_router(pages_router)  # 兜底路由需最后挂载
 
 # 后台预加载任务

@@ -70,6 +70,8 @@ data/embedding_models/
 *.code-workspace
 .claude
 CLAUDE.md
+.codex
+.kiro/
 /.workbuddy/
 
 # Rust: ignore target and cargo artifacts

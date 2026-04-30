@@ -357,6 +357,7 @@ async def _handle_config_update_command(
     plugin_id: str,
     res_sender: Any,
     logger: Any,
+    plugin_instance: Any = None,
 ) -> None:
     """处理 CONFIG_UPDATE 命令 - 配置热更新。
 
@@ -389,6 +390,28 @@ async def _handle_config_update_command(
         else:
             ctx._effective_config = new_config
         
+        # 自动刷新 PluginSettings 实例（如果插件定义了 Settings）
+        if plugin_instance is not None:
+            _refresh = getattr(plugin_instance, "_refresh_settings", None)
+            if callable(_refresh):
+                try:
+                    _refresh()
+                    logger.debug("[Plugin Process] PluginSettings refreshed after config update")
+                except Exception as _settings_err:
+                    logger.warning(
+                        "[Plugin Process] PluginSettings refresh failed, rolling back config: {}",
+                        _settings_err,
+                    )
+                    # 回滚 effective_config 以保持一致性
+                    ctx._effective_config = old_config
+                    try:
+                        _refresh()
+                    except Exception:
+                        logger.debug("[Plugin Process] PluginSettings rollback refresh failed", exc_info=True)
+                    ret_payload["error"] = f"PluginSettings refresh failed: {_settings_err}"
+                    res_sender.put(ret_payload, timeout=10.0)
+                    return
+
         # 触发 config_change 生命周期事件（如果存在）
         lifecycle_events = events_by_type.get("lifecycle", {})
         config_change_handler = lifecycle_events.get("config_change")
@@ -409,6 +432,14 @@ async def _handle_config_update_command(
                 # 回滚配置到变更前状态
                 ctx._effective_config = old_config
                 logger.debug("[Plugin Process] Config rolled back after handler failure")
+                # 回滚 PluginSettings 实例
+                if plugin_instance is not None:
+                    _refresh = getattr(plugin_instance, "_refresh_settings", None)
+                    if callable(_refresh):
+                        try:
+                            _refresh()
+                        except Exception:
+                            pass
                 ret_payload["error"] = f"config_change handler failed: {e}"
                 res_sender.put(ret_payload, timeout=10.0)
                 return
@@ -1063,6 +1094,26 @@ def _plugin_process_runner(
                     lanlan_name = ctx_obj.get("lanlan_name")
                     if lanlan_name:
                         ctx._current_lanlan = str(lanlan_name)
+                    _lang = ctx_obj.get("lang")
+                    if _lang:
+                        ctx._current_lang = str(_lang)
+            except Exception:
+                pass
+
+            # Store image attachments on the context's run scope so
+            # plugins can access them via ``self.get_attachments()``.
+            # Using a per-run-id dict avoids races when multiple
+            # triggers execute concurrently in the same process.
+            try:
+                raw_att = args.pop("_attachments", None) if isinstance(args, dict) else None
+                _current_attachments = raw_att if isinstance(raw_att, list) and raw_att else []
+                # Store on instance keyed by run_id for concurrent safety.
+                # Also set a "latest" fallback for plugins that don't use run scopes.
+                if not hasattr(instance, "_run_attachments"):
+                    instance._run_attachments = {}
+                if run_id:
+                    instance._run_attachments[run_id] = _current_attachments
+                instance._last_attachments = _current_attachments
             except Exception:
                 pass
 
@@ -1116,6 +1167,13 @@ def _plugin_process_runner(
             finally:
                 if run_id:
                     _run_tasks.pop(run_id, None)
+                    # Clean up per-run attachments to avoid memory leaks.
+                    try:
+                        run_att = getattr(instance, "_run_attachments", None)
+                        if isinstance(run_att, dict):
+                            run_att.pop(run_id, None)
+                    except Exception:
+                        pass
                 try:
                     res_sender.put(ret, timeout=10.0)
                 except Exception:
@@ -1135,6 +1193,9 @@ def _plugin_process_runner(
                     lanlan_name = ctx_obj.get("lanlan_name")
                     if lanlan_name:
                         ctx._current_lanlan = str(lanlan_name)
+                    _lang = ctx_obj.get("lang")
+                    if _lang:
+                        ctx._current_lang = str(_lang)
             except Exception:
                 pass
 
@@ -1307,6 +1368,7 @@ def _plugin_process_runner(
                     await _handle_config_update_command(
                         msg=msg, ctx=ctx, events_by_type=events_by_type,
                         plugin_id=plugin_id, res_sender=res_sender, logger=logger,
+                        plugin_instance=instance,
                     )
                     continue
 

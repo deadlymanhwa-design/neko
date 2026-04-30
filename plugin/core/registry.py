@@ -591,6 +591,30 @@ def scan_static_metadata(pid: str, cls: type, conf: dict, pdata: dict) -> None:
             handlers_updated = True
             if etype == "plugin_entry":
                 plugin_entry_method_map[(pid, str(eid))] = name
+
+    # Scan __routers__ class attribute for router-declared entries
+    router_classes = getattr(cls, "__routers__", None)
+    if isinstance(router_classes, (list, tuple)):
+        for router_cls in router_classes:
+            if not isinstance(router_cls, type):
+                continue
+            for name, member in inspect.getmembers(router_cls):
+                event_meta = getattr(member, EVENT_META_ATTR, None)
+                if event_meta is None and hasattr(member, "__wrapped__"):
+                    event_meta = getattr(member.__wrapped__, EVENT_META_ATTR, None)
+                if not event_meta:
+                    continue
+                etype = getattr(event_meta, "event_type", None) or "plugin_entry"
+                if etype != "plugin_entry":
+                    continue
+                eid = getattr(event_meta, "id", name)
+                handler_obj = EventHandler(meta=event_meta, handler=member)
+                with state.acquire_event_handlers_write_lock():
+                    state.event_handlers[f"{pid}.{eid}"] = handler_obj
+                    state.event_handlers[f"{pid}:plugin_entry:{eid}"] = handler_obj
+                handlers_updated = True
+                plugin_entry_method_map[(pid, str(eid))] = name
+
     if handlers_updated:
         state.invalidate_snapshot_cache("handlers")
 
@@ -799,6 +823,47 @@ def _extract_entries_preview(pid: str, cls: type, conf: dict, pdata: dict) -> Li
             if isinstance(meta_dict, dict) and "llm_result_fields" in meta_dict:
                 entry_preview["llm_result_fields"] = meta_dict["llm_result_fields"]
             results.append(entry_preview)
+    except Exception:
+        # Best-effort: preview must never break plugin listing.
+        pass
+
+    # 1b) Scan __routers__ class attribute for router-declared entries
+    try:
+        router_classes = getattr(cls, "__routers__", None)
+        if isinstance(router_classes, (list, tuple)):
+            for router_cls in router_classes:
+                if not isinstance(router_cls, type):
+                    continue
+                for name, member in inspect.getmembers(router_cls):
+                    event_meta = getattr(member, EVENT_META_ATTR, None)
+                    if event_meta is None and hasattr(member, "__wrapped__"):
+                        event_meta = getattr(member.__wrapped__, EVENT_META_ATTR, None)
+                    if not event_meta:
+                        continue
+                    etype = getattr(event_meta, "event_type", None) or "plugin_entry"
+                    if etype != "plugin_entry":
+                        continue
+                    eid = str(getattr(event_meta, "id", None) or name)
+                    if not eid or eid in seen:
+                        continue
+                    seen.add(eid)
+                    input_schema = _to_dict(getattr(event_meta, "input_schema", {}) or {})
+                    results.append({
+                        "id": eid,
+                        "name": str(getattr(event_meta, "name", "") or ""),
+                        "description": str(getattr(event_meta, "description", "") or ""),
+                        "event_key": f"{pid}.{eid}",
+                        "input_schema": input_schema,
+                        "return_message": "",
+                        "event_type": str(getattr(event_meta, "event_type", "plugin_entry") or "plugin_entry"),
+                        "kind": str(getattr(event_meta, "kind", "action") or "action"),
+                        "auto_start": bool(getattr(event_meta, "auto_start", False)),
+                        "timeout": getattr(event_meta, "timeout", None),
+                        "model_validate": bool(getattr(event_meta, "model_validate", True)),
+                        "llm_result_fields": _to_string_list(getattr(event_meta, "llm_result_fields", None)),
+                        "llm_result_schema": _to_dict(getattr(event_meta, "llm_result_schema", {}) or {}),
+                        "metadata": _to_dict(getattr(event_meta, "metadata", {}) or {}),
+                    })
     except Exception:
         # Best-effort: preview must never break plugin listing.
         pass

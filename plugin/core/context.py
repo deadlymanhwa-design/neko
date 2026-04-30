@@ -123,6 +123,8 @@ class PluginContext:
     _restored_from_freeze: bool = False  # 标记是否从冻结状态恢复
     _effective_config: Optional[Dict[str, Any]] = None
     _current_lanlan: Optional[str] = None
+    _current_lang: Optional[str] = None  # 用户语言（由主干通过 _ctx.lang 下发）
+    _manual_lang_override: Optional[str] = None  # 插件手动覆盖的用户语言
 
     @property
     def bus(self) -> "BusHubProtocol":
@@ -559,6 +561,175 @@ class PluginContext:
     def export_push_binary_url_sync(self, *, run_id: Optional[str] = None, binary_url: str, mime: Optional[str] = None, description: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None, timeout: float = 5.0) -> Dict[str, Any]:
         return self._run_coro_sync(self._export_push_binary_url_async(run_id=run_id, binary_url=binary_url, mime=mime, description=description, metadata=metadata, timeout=timeout), operation="export_push_binary_url")
 
+    # ==================== Image convenience wrappers ====================
+
+    async def _export_push_image_async(
+        self,
+        *,
+        run_id: Optional[str] = None,
+        image_data: Optional[bytes] = None,
+        image_url: Optional[str] = None,
+        mime: Optional[str] = None,
+        description: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        timeout: float = 10.0,
+    ) -> Dict[str, Any]:
+        """Push an image export, automatically choosing inline binary or URL.
+
+        Provide either ``image_data`` (raw bytes) or ``image_url`` (a URL
+        the host can fetch).
+
+        When ``image_data`` is given it is sent as inline base64.  The
+        inline limit is controlled by ``EXPORT_INLINE_BINARY_MAX_BYTES``
+        (default 256 KB).  For larger images, upload via the blob store
+        first and pass the resulting URL as ``image_url`` instead.
+
+        ``mime`` defaults to ``"image/png"`` when not specified.
+        """
+        resolved_mime = mime or "image/png"
+        meta = dict(metadata or {})
+        meta.setdefault("media_type", "image")
+
+        if image_data is not None and image_url is not None:
+            raise ValueError("export_push_image requires either image_data or image_url, not both")
+
+        if image_data is not None:
+            limit = int(EXPORT_INLINE_BINARY_MAX_BYTES) if EXPORT_INLINE_BINARY_MAX_BYTES is not None else 0
+            if limit > 0 and len(image_data) > limit:
+                raise ValueError(
+                    f"image_data ({len(image_data)} bytes) exceeds inline limit "
+                    f"({limit} bytes). Upload to blob store and use image_url instead."
+                )
+            return await self._export_push_async(
+                export_type="binary",
+                run_id=run_id,
+                binary_data=image_data,
+                mime=resolved_mime,
+                description=description,
+                metadata=meta,
+                timeout=timeout,
+            )
+        if image_url is not None:
+            return await self._export_push_async(
+                export_type="binary_url",
+                run_id=run_id,
+                binary_url=image_url,
+                mime=resolved_mime,
+                description=description,
+                metadata=meta,
+                timeout=timeout,
+            )
+        raise ValueError("export_push_image requires either image_data or image_url")
+
+    def export_push_image(
+        self,
+        *,
+        run_id: Optional[str] = None,
+        image_data: Optional[bytes] = None,
+        image_url: Optional[str] = None,
+        mime: Optional[str] = None,
+        description: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        timeout: float = 10.0,
+    ):
+        """Push an image export (smart sync/async proxy)."""
+        coro = self._export_push_image_async(
+            run_id=run_id, image_data=image_data, image_url=image_url,
+            mime=mime, description=description, metadata=metadata, timeout=timeout,
+        )
+        if self._is_in_event_loop():
+            return coro
+        return self._run_coro_sync(coro, operation="export_push_image")
+
+    async def export_push_image_async(
+        self,
+        *,
+        run_id: Optional[str] = None,
+        image_data: Optional[bytes] = None,
+        image_url: Optional[str] = None,
+        mime: Optional[str] = None,
+        description: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        timeout: float = 10.0,
+    ) -> Dict[str, Any]:
+        """Push an image export (explicit async)."""
+        return await self._export_push_image_async(
+            run_id=run_id, image_data=image_data, image_url=image_url,
+            mime=mime, description=description, metadata=metadata, timeout=timeout,
+        )
+
+    def export_push_image_sync(
+        self,
+        *,
+        run_id: Optional[str] = None,
+        image_data: Optional[bytes] = None,
+        image_url: Optional[str] = None,
+        mime: Optional[str] = None,
+        description: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        timeout: float = 10.0,
+    ) -> Dict[str, Any]:
+        """Push an image export (explicit sync)."""
+        return self._run_coro_sync(
+            self._export_push_image_async(
+                run_id=run_id, image_data=image_data, image_url=image_url,
+                mime=mime, description=description, metadata=metadata, timeout=timeout,
+            ),
+            operation="export_push_image",
+        )
+
+    # ==================== Attachment helpers ====================
+
+    def get_attachments(self) -> list[dict]:
+        """Return image attachments forwarded from the user's chat message.
+
+        Plugins receive attachments via the ``_attachments`` key in their
+        entry args.  This helper reads from the per-run attachment store
+        (falling back to the latest-trigger store) so plugin code can call
+        ``ctx.get_attachments()`` without manually digging into raw args.
+
+        Each item is ``{"type": "image_url", "url": "data:image/...;base64,..."}``
+        """
+        instance = getattr(self, "_instance", None)
+        if instance is None:
+            return []
+
+        # Prefer per-run attachments (concurrent-safe via contextvars).
+        current_run_id = self.run_id  # uses _CURRENT_RUN_ID ContextVar
+        if current_run_id:
+            run_att = getattr(instance, "_run_attachments", None)
+            if isinstance(run_att, dict):
+                per_run = run_att.get(current_run_id)
+                if isinstance(per_run, list):
+                    return list(per_run)
+
+        # Fallback: latest trigger (not concurrent-safe, but works for
+        # single-trigger-at-a-time plugins).
+        raw = getattr(instance, "_last_attachments", None)
+        if isinstance(raw, list):
+            return list(raw)
+        return []
+
+    # ==================== User language helpers ====================
+
+    def get_user_language(self) -> str:
+        """获取当前用户语言代码。
+
+        返回主干通过 ``_ctx.lang`` 下发的语言（如 ``"zh"``、``"en"``、``"zh-TW"``），
+        如果主干未下发则返回空字符串。插件可据此选择 i18n locale。
+
+        该值在每次 entry 触发时由 host 自动更新，也可通过
+        ``set_user_language()`` 手动覆盖。
+        """
+        return self._manual_lang_override or self._current_lang or ""
+
+    def set_user_language(self, lang: str) -> None:
+        """手动设置用户语言（覆盖主干下发值）。
+
+        传空字符串可清除覆盖，恢复为主干下发值。
+        """
+        self._manual_lang_override = str(lang).strip() if lang else None
+
     async def _run_update_async(
         self,
         *,
@@ -772,6 +943,7 @@ class PluginContext:
         if target_lanlan:
             metadata = dict(metadata or {})
             metadata["target_lanlan"] = target_lanlan
+
         # Prefer writing messages directly to message_plane ingest to isolate high-frequency writes
         # from the control plane and rely on ZMQ backpressure.
         if zmq is not None:

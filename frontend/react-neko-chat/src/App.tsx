@@ -10,6 +10,7 @@ import {
   type AvatarInteractionPayload,
   type AvatarToolStatePayload,
 } from './message-schema';
+import CommandPalette, { type CommandItem, type UserPreferences } from './CommandPalette';
 
 export type ChatWindowProps = ChatWindowSchemaProps & {
   onMessageAction?: (message: ChatMessage, action: MessageAction) => void;
@@ -21,6 +22,12 @@ export type ChatWindowProps = ChatWindowSchemaProps & {
   onAvatarToolStateChange?: (payload: AvatarToolStatePayload) => void;
   onJukeboxClick?: () => void;
   onTranslateToggle?: () => void;
+  quickActions?: CommandItem[];
+  quickActionsPreferences?: UserPreferences;
+  quickActionsLoading?: boolean;
+  onQuickActionExecute?: (actionId: string, value: unknown) => Promise<CommandItem | null>;
+  onQuickActionsRequest?: () => void;
+  onQuickActionsPreferencesChange?: (prefs: UserPreferences) => void;
 };
 
 const defaultMessages: ChatMessage[] = [];
@@ -565,13 +572,21 @@ export default function App({
   onAvatarToolStateChange,
   onJukeboxClick,
   onTranslateToggle,
+  quickActions,
+  quickActionsPreferences,
+  quickActionsLoading,
+  onQuickActionExecute,
+  onQuickActionsRequest,
+  onQuickActionsPreferencesChange,
   rollbackDraft,
   _rollbackKey,
   _toolCursorResetKey,
 }: ChatWindowProps) {
   const [draft, setDraft] = useState('');
   const [toolMenuOpen, setToolMenuOpen] = useState(false);
-  // 当 composer-bottom-bar 宽度 < 阈值时，把右侧 3 个工具按钮折叠成 ··· 菜单
+  const [quickActionsPanelOpen, setQuickActionsPanelOpen] = useState<boolean>(false);
+  const [quickActionsSlashMode, setQuickActionsSlashMode] = useState(false);
+  // 当 composer-bottom-bar 宽度 < 阈值时，把右侧工具按钮折叠成 ··· 菜单
   const [isCompactComposer, setIsCompactComposer] = useState(false);
   const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
   const [activeCursorToolId, setActiveCursorToolId] = useState<string | null>(null);
@@ -610,6 +625,7 @@ export default function App({
   const [floatingHearts, setFloatingHearts] = useState<FloatingHeart[]>([]);
   const [floatingFistDrops, setFloatingFistDrops] = useState<FloatingFistDrop[]>([]);
   const submittingRef = useRef(false);
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const lastRollbackKeyRef = useRef('');
   const lastToolCursorResetKeyRef = useRef('');
   const canSubmit = draft.trim().length > 0 || composerAttachments.length > 0;
@@ -1313,6 +1329,41 @@ export default function App({
     clearGlobalToolCursorState();
   }, []);
 
+  const handleQuickActionInjectText = useCallback((text: string) => {
+    setDraft(prev => {
+      if (!prev || !prev.trim()) return text;
+      return prev + ' ' + text;
+    });
+    setQuickActionsPanelOpen(false);
+    requestAnimationFrame(() => {
+      composerTextareaRef.current?.focus();
+    });
+  }, []);
+
+  const handleQuickActionNavigate = useCallback((target: string, openIn: string) => {
+    // Strict allowlist: only http(s) and relative URLs
+    if (!target) return;
+    const isRelative = target.startsWith('/') || target.startsWith('./') || target.startsWith('../');
+    const isHttp = /^https?:\/\//i.test(target);
+    if (!isRelative && !isHttp) return;
+    if (openIn === 'same_tab') {
+      window.location.href = target;
+    } else {
+      window.open(target, '_blank', 'noopener,noreferrer');
+    }
+  }, []);
+
+  const handleQuickActionExecute = useCallback(async (actionId: string, value: unknown): Promise<CommandItem | null> => {
+    if (onQuickActionExecute) {
+      return onQuickActionExecute(actionId, value);
+    }
+    return null;
+  }, [onQuickActionExecute]);
+
+  const handleQuickActionsPreferencesChange = useCallback((prefs: UserPreferences) => {
+    if (onQuickActionsPreferencesChange) onQuickActionsPreferencesChange(prefs);
+  }, [onQuickActionsPreferencesChange]);
+
   function submitDraft() {
     if (submittingRef.current) return;
     const text = draft.trim();
@@ -1326,7 +1377,7 @@ export default function App({
     }
   }
 
-  // 右侧 3 个工具按钮：在 compact 与 normal 两种布局中复用同一份 JSX，
+  // 右侧工具按钮：在 compact 与 normal 两种布局中复用同一份 JSX，
   // 既避免重复，也保证 ref/事件绑定在两种模式下行为一致。
   const translateButtonNode = (
     <button
@@ -1338,6 +1389,28 @@ export default function App({
       onClick={() => onTranslateToggle?.()}
     >
       <img src="/static/icons/translate_icon.png" alt="" aria-hidden="true" />
+    </button>
+  );
+
+  const quickActionsButtonNode = (
+    <button
+      className={`composer-tool-btn${quickActionsPanelOpen ? ' is-active' : ''}`}
+      type="button"
+      aria-label={i18n('chat.quickActionsAriaLabel', '快捷操作')}
+      title={i18n('chat.quickActionsLabel', '快捷操作')}
+      aria-pressed={quickActionsPanelOpen}
+      aria-expanded={quickActionsPanelOpen}
+      onClick={() => {
+        const willOpen = !quickActionsPanelOpen;
+        setQuickActionsPanelOpen(willOpen);
+        setOverflowMenuOpen(false);
+        if (willOpen) {
+          setQuickActionsSlashMode(false);
+          if (onQuickActionsRequest) onQuickActionsRequest();
+        }
+      }}
+    >
+      <img src="/static/icons/quick_actions_icon.png" alt="" aria-hidden="true" />
     </button>
   );
 
@@ -1593,6 +1666,19 @@ export default function App({
               ))}
             </div>
           ) : null}
+          {quickActionsPanelOpen ? (
+            <CommandPalette
+              items={quickActions ?? []}
+              preferences={quickActionsPreferences ?? { pinned: [], hidden: [], recent: [] }}
+              loading={quickActionsLoading}
+              slashMode={quickActionsSlashMode}
+              onExecute={handleQuickActionExecute}
+              onInjectText={handleQuickActionInjectText}
+              onNavigate={handleQuickActionNavigate}
+              onPreferencesChange={handleQuickActionsPreferencesChange}
+              onClose={() => { setQuickActionsPanelOpen(false); setQuickActionsSlashMode(false); }}
+            />
+          ) : null}
           <form className="composer" onSubmit={(event) => {
             event.preventDefault();
             submitDraft();
@@ -1600,11 +1686,23 @@ export default function App({
             <div className="composer-input-shell">
               <textarea
                 className="composer-input"
+                ref={composerTextareaRef}
                 placeholder={inputPlaceholder}
                 aria-label={inputPlaceholder}
                 rows={1}
                 value={draft}
-                onChange={(event) => { setDraft(event.target.value); }}
+                onChange={(event) => {
+                  const val = event.target.value;
+                  // Detect "/" typed into empty input → open command palette in slash mode
+                  if (val === '/' && !draft && !quickActionsPanelOpen) {
+                    setQuickActionsSlashMode(true);
+                    setQuickActionsPanelOpen(true);
+                    if (onQuickActionsRequest) onQuickActionsRequest();
+                    // Don't put "/" into the draft
+                    return;
+                  }
+                  setDraft(val);
+                }}
                 onKeyDown={(event) => {
                   if (event.nativeEvent.isComposing) return;
                   if (event.key === 'Enter' && !event.shiftKey) {
@@ -1638,6 +1736,8 @@ export default function App({
                     <div className="composer-tools-right" key="composer-tools-expanded">
                       <span className="composer-tool-divider" aria-hidden="true">|</span>
                       {translateButtonNode}
+                      <span className="composer-tool-divider" aria-hidden="true">|</span>
+                      {quickActionsButtonNode}
                       <span className="composer-tool-divider" aria-hidden="true">|</span>
                       {jukeboxButtonNode}
                       <span className="composer-tool-divider" aria-hidden="true">|</span>
@@ -1676,6 +1776,7 @@ export default function App({
                             aria-label={overflowMenuAriaLabel}
                           >
                             {translateButtonNode}
+                            {quickActionsButtonNode}
                             {jukeboxButtonNode}
                             {emojiToolMenuNode}
                           </div>
